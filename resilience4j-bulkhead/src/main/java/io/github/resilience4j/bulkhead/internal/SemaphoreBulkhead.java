@@ -56,7 +56,7 @@ public class SemaphoreBulkhead implements Bulkhead {
     private static final String TAGS_MUST_NOTE_BE_NULL = "Tags must not be null";
 
     private final String name;
-    private final Semaphore semaphore;
+    private final ExtendedSemaphore semaphore;
     private final BulkheadMetrics metrics;
     private final BulkheadEventProcessor eventProcessor;
     private final ConcurrentLinkedQueue<PendingPermission> pendingPermissions =
@@ -88,11 +88,12 @@ public class SemaphoreBulkhead implements Bulkhead {
      */
     public SemaphoreBulkhead(String name, @Nullable BulkheadConfig bulkheadConfig,
         Map<String, String> tags) {
+        super();
         this.name = name;
         this.config = requireNonNull(bulkheadConfig, CONFIG_MUST_NOT_BE_NULL);
         this.tags = requireNonNull(tags, TAGS_MUST_NOTE_BE_NULL);
         // init semaphore
-        this.semaphore = new Semaphore(config.getMaxConcurrentCalls(), config.isFairCallHandlingEnabled());
+        this.semaphore = new ExtendedSemaphore(config.getMaxConcurrentCalls(), config.isFairCallHandlingEnabled());
 
         this.metrics = new BulkheadMetrics();
         this.eventProcessor = new BulkheadEventProcessor();
@@ -139,7 +140,7 @@ public class SemaphoreBulkhead implements Bulkhead {
         try {
             int delta = newConfig.getMaxConcurrentCalls() - config.getMaxConcurrentCalls();
             if (delta < 0) {
-                semaphore.acquireUninterruptibly(-delta);
+                semaphore.reducePermits(-delta);
             } else if (delta > 0) {
                 semaphore.release(delta);
             }
@@ -433,12 +434,23 @@ public class SemaphoreBulkhead implements Bulkhead {
 
         @Override
         public int getAvailableConcurrentCalls() {
-            return semaphore.availablePermits();
+            return Math.max(0, semaphore.availablePermits());
         }
 
         @Override
         public int getMaxAllowedConcurrentCalls() {
             return config.getMaxConcurrentCalls();
+        }
+    }
+
+    private final class ExtendedSemaphore extends Semaphore {
+        ExtendedSemaphore(int permits, boolean fair) {
+            super(permits, fair);
+        }
+
+        @Override
+        protected void reducePermits(int reduction) {
+            super.reducePermits(reduction);
         }
     }
 }
