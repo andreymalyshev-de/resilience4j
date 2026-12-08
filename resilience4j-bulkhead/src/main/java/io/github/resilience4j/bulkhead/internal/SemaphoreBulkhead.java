@@ -41,6 +41,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
@@ -51,6 +52,20 @@ import static java.util.Objects.requireNonNull;
  * A Bulkhead implementation based on a semaphore.
  */
 public class SemaphoreBulkhead implements Bulkhead {
+
+    private record LatencyWindow(
+            long endTime,
+            long count,
+            long totalLatency
+    ) {}
+
+    private record LatencySnapshot(
+            long M,
+            double H,
+            double C,
+            double P,
+            double O
+    ) {}
 
     private static final String CONFIG_MUST_NOT_BE_NULL = "Config must not be null";
     private static final String TAGS_MUST_NOTE_BE_NULL = "Tags must not be null";
@@ -244,6 +259,18 @@ public class SemaphoreBulkhead implements Bulkhead {
         grantPendingPermissions();
     }
 
+    @Override
+    public void onComplete(long t0, long t1) {
+        long t2 = System.nanoTime(); // more precise than System.currentTimeMillis()
+        long permissionWaitingTime = t1 - t0;
+        long operationLatency = t2 - t1;
+        try {
+            // TODO
+        } finally {
+            onComplete();
+        }
+    }
+
     /**
      * {@inheritDoc}
      */
@@ -428,6 +455,12 @@ public class SemaphoreBulkhead implements Bulkhead {
     }
 
     private final class BulkheadMetrics implements Metrics {
+        // M - Minimum latency reference
+        // H - Historical total latency, per se 30s window
+        // C - Current total latency, C = P + O per se 1s window
+        // P - Average permission waiting, per se 1s window
+        // 0 - Average operation latency, per se 1s window
+        private AtomicLong M, H, C, P, O = new AtomicLong();
 
         private BulkheadMetrics() {
         }

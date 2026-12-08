@@ -65,11 +65,13 @@ public interface Bulkhead {
     static <T> CheckedSupplier<T> decorateCheckedSupplier(Bulkhead bulkhead,
                                                           CheckedSupplier<T> supplier) {
         return () -> {
+            long t0 = System.nanoTime();
             bulkhead.acquirePermission();
+            long t1 = System.nanoTime();
             try {
                 return supplier.get();
             } finally {
-                bulkhead.onComplete();
+                bulkhead.onComplete(t0, t1);
             }
         };
     }
@@ -435,6 +437,15 @@ public interface Bulkhead {
      * Records a completed call and releases a permission.
      */
     void onComplete();
+
+    /**
+     * Records a completed call and releases a permission.
+     * Here it with the timestamps before and after acquiring a permission
+     */
+    // default - overriding is optional
+    default void onComplete(long t0, long t1) {
+        onComplete();
+    }
 
     /**
      * Returns the name of this bulkhead.
