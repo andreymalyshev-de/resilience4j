@@ -32,6 +32,8 @@ import io.github.resilience4j.core.exception.AcquirePermissionCancelledException
 import io.github.resilience4j.core.lang.Nullable;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -59,6 +61,11 @@ public class SemaphoreBulkhead implements Bulkhead {
             long totalLatency
     ) {}
 
+    // M - Minimum latency reference
+    // H - Historical total latency, per se 30s window
+    // C - Current total latency, C = P + O per se 1s window
+    // P - Average permission waiting, per se 1s window
+    // 0 - Average operation latency, per se 1s window
     private record LatencySnapshot(
             long M,
             double H,
@@ -265,7 +272,7 @@ public class SemaphoreBulkhead implements Bulkhead {
         long permissionWaitingTime = t1 - t0;
         long operationLatency = t2 - t1;
         try {
-            // TODO
+            metrics.recordLatency(permissionWaitingTime, operationLatency);
         } finally {
             onComplete();
         }
@@ -454,15 +461,78 @@ public class SemaphoreBulkhead implements Bulkhead {
         }
     }
 
+    // final class cannot be extended
     private final class BulkheadMetrics implements Metrics {
-        // M - Minimum latency reference
-        // H - Historical total latency, per se 30s window
-        // C - Current total latency, C = P + O per se 1s window
-        // P - Average permission waiting, per se 1s window
-        // 0 - Average operation latency, per se 1s window
-        private AtomicLong M, H, C, P, O = new AtomicLong();
+        private static final long CURRENT_WINDOW = TimeUnit.SECONDS.toNanos(1);
+        private static final long HISTORICAL_WINDOW = TimeUnit.SECONDS.toNanos(30);
+        private static final int MIN_SAMPLES = 20;
+        private final Deque<LatencyWindow> history = new ArrayDeque<>();
+        private long windowStart;
+        private long requestCount = 0;
+        private long permissionSum = 0; // sum for permission waiting times among requests
+        private long operationSum = 0; // sum for operational latencies among requests
+        private long historicalSum = 0;
+        private long historicalCount = 0;
+        private long minimum = Long.MAX_VALUE; // min latency observed across all requests
+        private volatile LatencySnapshot latest;
 
         private BulkheadMetrics() {
+        }
+
+        // this method records permission and operation latencies for one single request
+
+        // if conditions for starting a new current window are satisfied
+        // calculate the five main latencies and proceed with the next request
+        private synchronized void recordLatency(long permission, long operation) {
+            long now = System.nanoTime();
+
+            if (requestCount == 0) {
+                windowStart = now;
+            }
+
+            requestCount++;
+            permissionSum += permission;
+            operationSum += operation;
+
+            minimum = Math.min(minimum, permission + operation);
+
+            if (now - windowStart >= CURRENT_WINDOW
+                    && requestCount >= MIN_SAMPLES) {
+                calculateLatencies(now);
+            }
+        }
+
+        // this method calculates the hist latency
+        // and the current latency snapshot
+        private void calculateLatencies(long now) {
+            // Remove outdated historical windows
+            while (!history.isEmpty() && now - history.peekFirst().endTime() > HISTORICAL_WINDOW) {
+                historicalCount -= history.peekFirst().count;
+                historicalSum -= history.peekFirst().totalLatency;
+                history.removeFirst();
+            }
+
+            double H = historicalCount == 0 ? Double.NaN : (double) historicalSum / historicalCount;
+
+            // Calculate current latencies
+            double P = (double) permissionSum / requestCount;
+            double O = (double) operationSum / requestCount;
+            double C = P + O;
+
+            // Publish a consistent snapshot
+            latest = new LatencySnapshot(minimum, H, C, P, O);
+
+            // Move the current window into history
+            history.addLast(new LatencyWindow(
+                    now, requestCount, permissionSum + operationSum
+            ));
+            historicalCount += requestCount;
+            historicalSum += permissionSum + operationSum;
+
+            // Reset current measurements
+            requestCount = 0;
+            permissionSum = 0;
+            operationSum = 0;
         }
 
         @Override

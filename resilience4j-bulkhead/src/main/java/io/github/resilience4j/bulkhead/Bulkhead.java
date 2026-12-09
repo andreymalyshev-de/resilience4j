@@ -189,11 +189,13 @@ public interface Bulkhead {
      */
     static <T> Supplier<T> decorateSupplier(Bulkhead bulkhead, Supplier<T> supplier) {
         return () -> {
+            long t0 = System.nanoTime();
             bulkhead.acquirePermission();
+            long t1 = System.nanoTime();
             try {
                 return supplier.get();
             } finally {
-                bulkhead.onComplete();
+                bulkhead.onComplete(t0, t1);
             }
         };
     }

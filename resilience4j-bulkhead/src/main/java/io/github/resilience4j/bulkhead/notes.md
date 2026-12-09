@@ -22,3 +22,7 @@ and *throughput* (how many reqs were executed in a timeframe)
 
 as exec time can change, min can become outdated when the exec time increases. probe decreasing 
 concurrency and if not helps make MIN = OT
+
+
+***ADD ADJUSTMENT MECHANISM TO MIN_SAMPLES***
+***why latSnap volatile?***
