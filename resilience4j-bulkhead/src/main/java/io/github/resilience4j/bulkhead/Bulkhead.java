@@ -65,13 +65,20 @@ public interface Bulkhead {
     static <T> CheckedSupplier<T> decorateCheckedSupplier(Bulkhead bulkhead,
                                                           CheckedSupplier<T> supplier) {
         return () -> {
-            long t0 = System.nanoTime();
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
-            long t1 = System.nanoTime();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 return supplier.get();
             } finally {
-                bulkhead.onComplete(t0, t1);
+                if (measure) {
+                    // prevents 0 0 from going to the statistics
+                    // if another thread enabled adjustments in between admission and completion
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -85,27 +92,27 @@ public interface Bulkhead {
      * @return a supplier which is decorated by a Bulkhead.
      */
     static <T> Supplier<CompletionStage<T>> decorateCompletionStage(Bulkhead bulkhead,
-        Supplier<CompletionStage<T>> supplier) {
+                                                                    Supplier<CompletionStage<T>> supplier) {
         return () -> {
 
             final CompletableFuture<T> promise = new CompletableFuture<>();
 
             if (!bulkhead.tryAcquirePermission()) {
                 promise.completeExceptionally(
-                    BulkheadFullException.createBulkheadFullException(bulkhead));
+                        BulkheadFullException.createBulkheadFullException(bulkhead));
             } else {
                 try {
                     supplier.get()
-                        .whenComplete(
-                            (result, throwable) -> {
-                                bulkhead.onComplete();
-                                if (throwable != null) {
-                                    promise.completeExceptionally(throwable);
-                                } else {
-                                    promise.complete(result);
-                                }
-                            }
-                        );
+                            .whenComplete(
+                                    (result, throwable) -> {
+                                        bulkhead.onComplete();
+                                        if (throwable != null) {
+                                            promise.completeExceptionally(throwable);
+                                        } else {
+                                            promise.complete(result);
+                                        }
+                                    }
+                            );
                 } catch (Throwable throwable) {
                     bulkhead.onComplete();
                     promise.completeExceptionally(throwable);
@@ -151,11 +158,18 @@ public interface Bulkhead {
      */
     static CheckedRunnable decorateCheckedRunnable(Bulkhead bulkhead, CheckedRunnable runnable) {
         return () -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 runnable.run();
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -170,11 +184,18 @@ public interface Bulkhead {
      */
     static <T> Callable<T> decorateCallable(Bulkhead bulkhead, Callable<T> callable) {
         return () -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 return callable.call();
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -189,13 +210,18 @@ public interface Bulkhead {
      */
     static <T> Supplier<T> decorateSupplier(Bulkhead bulkhead, Supplier<T> supplier) {
         return () -> {
-            long t0 = System.nanoTime();
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
-            long t1 = System.nanoTime();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 return supplier.get();
             } finally {
-                bulkhead.onComplete(t0, t1);
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -210,11 +236,18 @@ public interface Bulkhead {
      */
     static <T> Consumer<T> decorateConsumer(Bulkhead bulkhead, Consumer<T> consumer) {
         return t -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 consumer.accept(t);
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -230,11 +263,18 @@ public interface Bulkhead {
     static <T> CheckedConsumer<T> decorateCheckedConsumer(Bulkhead bulkhead,
                                                           CheckedConsumer<T> consumer) {
         return t -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 consumer.accept(t);
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -248,11 +288,18 @@ public interface Bulkhead {
      */
     static Runnable decorateRunnable(Bulkhead bulkhead, Runnable runnable) {
         return () -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 runnable.run();
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -268,11 +315,18 @@ public interface Bulkhead {
      */
     static <T, R> Function<T, R> decorateFunction(Bulkhead bulkhead, Function<T, R> function) {
         return (T t) -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 return function.apply(t);
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -289,11 +343,18 @@ public interface Bulkhead {
     static <T, R> CheckedFunction<T, R> decorateCheckedFunction(Bulkhead bulkhead,
                                                                 CheckedFunction<T, R> function) {
         return (T t) -> {
+            boolean measure = bulkhead.isLatencyMeasurementEnabled();
+            long t0 = measure ? System.nanoTime() : 0L;
             bulkhead.acquirePermission();
+            long t1 = measure ? System.nanoTime() : 0L;
             try {
                 return function.apply(t);
             } finally {
-                bulkhead.onComplete();
+                if (measure) {
+                    bulkhead.onComplete(t0, t1);
+                } else {
+                    bulkhead.onComplete();
+                }
             }
         };
     }
@@ -447,6 +508,10 @@ public interface Bulkhead {
     // default - overriding is optional
     default void onComplete(long t0, long t1) {
         onComplete();
+    }
+
+    default boolean isLatencyMeasurementEnabled() {
+        return false;
     }
 
     /**

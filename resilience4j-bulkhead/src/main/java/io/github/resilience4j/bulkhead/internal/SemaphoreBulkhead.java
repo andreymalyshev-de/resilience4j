@@ -71,7 +71,11 @@ public class SemaphoreBulkhead implements Bulkhead {
             double H,
             double C,
             double P,
-            double O
+            double O,
+            double actualConcurrency,
+            int peakConcurrency,
+            long rejectedRequests,
+            boolean admissionPressure
     ) {}
 
     private static final String CONFIG_MUST_NOT_BE_NULL = "Config must not be null";
@@ -82,7 +86,7 @@ public class SemaphoreBulkhead implements Bulkhead {
     private final BulkheadMetrics metrics;
     private final BulkheadEventProcessor eventProcessor;
     private final ConcurrentLinkedQueue<PendingPermission> pendingPermissions =
-        new ConcurrentLinkedQueue<>();
+            new ConcurrentLinkedQueue<>();
     private final AtomicInteger grantsInProgress = new AtomicInteger();
 
     private final ReentrantLock lock = new ReentrantLock();
@@ -90,6 +94,54 @@ public class SemaphoreBulkhead implements Bulkhead {
     @SuppressWarnings("squid:S3077")
     // this object is immutable and we replace ref entirely during config change.
     private volatile BulkheadConfig config;
+
+
+    // below: ADJUSTABLE values for limitation controlling logic
+
+    // O can exceed M by 20% before triggering a downward probe.
+    private static final double LATENCY_TOLERANCE = 0.20;
+    // reduction of O by at least 10% is considered significant.
+    private static final double PROBE_IMPROVEMENT = 0.10;
+    private static final int[] PROBE_REDUCTIONS = {10, 20, 40};
+    private static final double MIN_PROBE_CONCURRENCY_DROP = 0.10;
+
+    // Minimum actual concurrency reduction required to (if >= 0.25 decrease, but no improvements -> increase M)
+    // consider increasing M if O remains approximately unchanged.
+    private static final double BASELINE_CONCURRENCY_DROP = 0.25;
+
+    // Number of observation windows at the final probe limit
+    // required to evaluate a baseline update.
+    private static final int BASELINE_WINDOWS = 2;
+
+    // Number of snapshots during which no limit adjustments
+    // are performed after rollback.
+    private static final int COOLDOWN_WINDOWS = 5;
+
+    // prevent the controller from stopping all admissions.
+    private static final int MIN_CONCURRENCY = BulkheadConfig.MIN_ADAPTIVE_CONCURRENT_CALLS;
+    // prevent uncontrolled growth.
+    private static final int MAX_CONCURRENCY = BulkheadConfig.MAX_ADAPTIVE_CONCURRENT_CALLS;
+
+    // Probing variables:
+    // sets the reference concurrency limit
+    private int probeBaseLimit;
+    // sets the reference O value
+    private double probeBaseOperation;
+    // sets the reference actual concurrency
+    private double probeBaseConcurrency;
+    // current decrease step
+    private int probeStep;
+    // current waiting window (holding to see if anything changed)
+    private int finalProbeWindows;
+    // proof that M can be updated upwards
+    private boolean baselineEvidence;
+    // Op Sum for all waiting windows
+    private double baselineOperationSum;
+    // current cooldownWindows left
+    private int cooldownWindows;
+    // sets the timestamp for begin of the probing
+    // requests that got into the system before this time won't be considered
+    private long samplesAfter = System.nanoTime();
 
     /**
      * Creates a bulkhead using a configuration supplied
@@ -109,7 +161,7 @@ public class SemaphoreBulkhead implements Bulkhead {
      * @param tags           the tags to add to the Bulkhead
      */
     public SemaphoreBulkhead(String name, @Nullable BulkheadConfig bulkheadConfig,
-        Map<String, String> tags) {
+                             Map<String, String> tags) {
         super();
         this.name = name;
         this.config = requireNonNull(bulkheadConfig, CONFIG_MUST_NOT_BE_NULL);
@@ -148,7 +200,7 @@ public class SemaphoreBulkhead implements Bulkhead {
      * @param tags           tags to add to the Bulkhead
      */
     public SemaphoreBulkhead(String name, Supplier<BulkheadConfig> configSupplier,
-        Map<String, String> tags) {
+                             Map<String, String> tags) {
         this(name, configSupplier.get(), tags);
     }
 
@@ -157,20 +209,32 @@ public class SemaphoreBulkhead implements Bulkhead {
      */
     @Override
     public void changeConfig(final BulkheadConfig newConfig) {
+        requireNonNull(newConfig, CONFIG_MUST_NOT_BE_NULL);
         lock.lock();
-
         try {
-            int delta = newConfig.getMaxConcurrentCalls() - config.getMaxConcurrentCalls();
-            if (delta < 0) {
-                semaphore.reducePermits(-delta);
-            } else if (delta > 0) {
-                semaphore.release(delta);
-            }
-            config = newConfig;
+            applyConfigLocked(newConfig);
+            clearProbe();
+            cooldownWindows = 0;
+            samplesAfter = System.nanoTime();
+            metrics.resetAll();
         } finally {
             lock.unlock();
         }
         grantPendingPermissions();
+    }
+
+    private void applyConfigLocked(BulkheadConfig newConfig) {
+        int delta = newConfig.getMaxConcurrentCalls() - config.getMaxConcurrentCalls();
+        if (delta < 0) {
+            if (config.isAdaptiveEnabled() || newConfig.isAdaptiveEnabled()) {
+                semaphore.reducePermits(-delta);
+            } else {
+                semaphore.acquireUninterruptibly(-delta);
+            }
+        } else if (delta > 0) {
+            semaphore.release(delta);
+        }
+        config = newConfig;
     }
 
     /**
@@ -179,10 +243,13 @@ public class SemaphoreBulkhead implements Bulkhead {
     @Override
     public boolean tryAcquirePermission() {
         boolean callPermitted = tryEnterBulkhead();
+        if (!callPermitted && !Thread.currentThread().isInterrupted()) {
+            recordRejection();
+        }
 
         publishBulkheadEvent(
-            () -> callPermitted ? new BulkheadOnCallPermittedEvent(name)
-                : new BulkheadOnCallRejectedEvent(name)
+                () -> callPermitted ? new BulkheadOnCallPermittedEvent(name)
+                        : new BulkheadOnCallRejectedEvent(name)
         );
 
         return callPermitted;
@@ -214,9 +281,10 @@ public class SemaphoreBulkhead implements Bulkhead {
         }
         Duration maxWaitDuration = config.getMaxWaitDuration();
         if (maxWaitDuration.isZero()) {
+            recordRejection();
             publishBulkheadEvent(() -> new BulkheadOnCallRejectedEvent(name));
             return CompletableFuture
-                .failedFuture(BulkheadFullException.createBulkheadFullException(this));
+                    .failedFuture(BulkheadFullException.createBulkheadFullException(this));
         }
         PendingPermission permission = new PendingPermission();
         ScheduledFuture<?> timeoutTask;
@@ -224,7 +292,7 @@ public class SemaphoreBulkhead implements Bulkhead {
             timeoutTask = SchedulerFactory.getInstance().getScheduler().schedule(() -> {
                 if (permission.tryExpire()) {
                     permission.completeExceptionally(
-                        BulkheadFullException.createBulkheadFullException(this));
+                            BulkheadFullException.createBulkheadFullException(this));
                 }
             }, toNanosSaturated(maxWaitDuration), TimeUnit.NANOSECONDS);
         } catch (RejectedExecutionException e) {
@@ -239,6 +307,7 @@ public class SemaphoreBulkhead implements Bulkhead {
                 pendingPermissions.remove(permission);
                 // A cancelled request was withdrawn by the caller, the Bulkhead did not reject it
                 if (!(throwable instanceof CancellationException)) {
+                    recordRejection();
                     publishBulkheadEvent(() -> new BulkheadOnCallRejectedEvent(name));
                 }
             }
@@ -267,14 +336,47 @@ public class SemaphoreBulkhead implements Bulkhead {
     }
 
     @Override
+    public boolean isLatencyMeasurementEnabled() {
+        return config.isAdaptiveEnabled();
+    }
+
+    @Override
     public void onComplete(long t0, long t1) {
-        long t2 = System.nanoTime(); // more precise than System.currentTimeMillis()
-        long permissionWaitingTime = t1 - t0;
-        long operationLatency = t2 - t1;
-        try {
-            metrics.recordLatency(permissionWaitingTime, operationLatency);
-        } finally {
+        long t2 = System.nanoTime();
+        BulkheadConfig observedConfig = config;
+        if (!observedConfig.isAdaptiveEnabled()) {
             onComplete();
+            return;
+        }
+
+        int inFlight = observedConfig.getMaxConcurrentCalls() - semaphore.availablePermits();
+        boolean queued = semaphore.hasQueuedThreads() || !pendingPermissions.isEmpty(); // ?
+        onComplete();
+
+        boolean adjusted = false;
+        lock.lock();  // lock should protect only the most important parts of the code to make it faster
+        try {
+            // between defining observedConfig and this check another thread could modify the cur config
+            if (config == observedConfig && t0 - samplesAfter >= 0) {
+                // request completed - record the latency
+                LatencySnapshot snapshot = metrics.recordLatency(
+                        t1 - t0, t2 - t1, Math.max(0, inFlight), queued);
+                if (snapshot != null) {
+                    evaluateLatencies(snapshot);
+                    adjusted = config != observedConfig;
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+        if (adjusted) { // what's this for?
+            grantPendingPermissions(); // if we increased the limit, we can grant some permissions immediately
+        }
+    }
+
+    private void recordRejection() {
+        if (config.isAdaptiveEnabled()) {
+            metrics.rejectedRequests.incrementAndGet();
         }
     }
 
@@ -390,6 +492,127 @@ public class SemaphoreBulkhead implements Bulkhead {
         }
     }
 
+    private void evaluateLatencies(LatencySnapshot snapshot) {
+        if (probeBaseLimit != 0) {
+            evaluateProbe(snapshot);
+            return;
+        }
+        if (cooldownWindows > 0) {
+            cooldownWindows--;
+            return;
+        }
+        if (snapshot.O() <= snapshot.M() * (1 + LATENCY_TOLERANCE)) {
+            // it tells whether there was demand for additional concurrency, i.e. whether there were reqs waiting for permission in the queue
+            // -> if O is healthy and no requests are waiting we just hold
+            if (snapshot.admissionPressure()) { // what is it?
+                increaseLimit();
+            }
+        } else {
+            startProbe(snapshot);
+        }
+    }
+
+    private void startProbe(LatencySnapshot snapshot) {
+        probeBaseLimit = config.getMaxConcurrentCalls();
+        probeBaseOperation = snapshot.O();
+        // sets the base for the actual concurrency which can be lower than the limit set
+        probeBaseConcurrency = snapshot.actualConcurrency();
+        probeStep = 0;
+        finalProbeWindows = 0;
+        // tells if M can be updated
+        baselineEvidence = true;
+        baselineOperationSum = 0;
+        decreaseLimit();
+    }
+
+    private void evaluateProbe(LatencySnapshot snapshot) {
+        double operation = snapshot.O();
+        double actual = snapshot.actualConcurrency();
+        // tells if the actual concurrency dropped significantly enough
+        boolean lowerConcurrency = actual <= probeBaseConcurrency * (1 - MIN_PROBE_CONCURRENCY_DROP);
+        boolean improved = operation <= probeBaseOperation * (1 - PROBE_IMPROVEMENT);
+        boolean healthy = operation <= snapshot.M() * (1 + LATENCY_TOLERANCE);
+
+        if (healthy || (lowerConcurrency && improved)) {
+            clearProbe();
+            if (!healthy) {
+                startProbe(snapshot);
+            }
+            return;
+        }
+
+        if (decreaseLimit()) {
+            return;
+        }
+
+        boolean stable = Math.abs(operation - probeBaseOperation)
+                <= probeBaseOperation * PROBE_IMPROVEMENT;
+        boolean substantialReduction = actual <= probeBaseConcurrency * (1 - BASELINE_CONCURRENCY_DROP);
+        // acural tells how many concurrencies are used for reqs ->
+        // if less reqs than min concurrencies -> true
+        boolean alreadyAtMinimum = probeBaseLimit == MIN_CONCURRENCY && actual <= MIN_CONCURRENCY;
+        baselineEvidence &= stable && (substantialReduction || alreadyAtMinimum);
+        baselineOperationSum += operation;
+        if (++finalProbeWindows < BASELINE_WINDOWS) {
+            return;
+        }
+
+        if (baselineEvidence) {
+            // min for the observed latency
+            metrics.updateMinimum(baselineOperationSum / finalProbeWindows);
+        }
+        rollback();
+    }
+
+    private void clearProbe() {
+        probeBaseLimit = 0;
+        probeBaseOperation = 0;
+        probeBaseConcurrency = 0;
+        probeStep = 0;
+        finalProbeWindows = 0;
+        baselineEvidence = false;
+        baselineOperationSum = 0;
+    }
+
+    private void rollback() {
+        int target = probeBaseLimit;
+        clearProbe();
+        adjustLimit(target);
+        cooldownWindows = COOLDOWN_WINDOWS;
+    }
+
+    private void increaseLimit() {
+        int current = config.getMaxConcurrentCalls();
+        if (current < MAX_CONCURRENCY) {
+            adjustLimit(current + 1);
+        }
+    }
+
+    private boolean decreaseLimit() {
+        while (probeStep < PROBE_REDUCTIONS.length) {
+            int reduction = PROBE_REDUCTIONS[probeStep++];
+            int target = Math.max(MIN_CONCURRENCY,
+                    (int) ((long) probeBaseLimit * (100 - reduction) / 100));
+            if (target < config.getMaxConcurrentCalls()) {
+                adjustLimit(target);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void adjustLimit(int newLimit) {
+        if (newLimit == config.getMaxConcurrentCalls()) {
+            return;
+        }
+        BulkheadConfig newConfig = BulkheadConfig.from(config)
+                .maxConcurrentCalls(newLimit)
+                .build();
+        applyConfigLocked(newConfig);
+        samplesAfter = System.nanoTime();
+        metrics.resetCurrentWindow();
+    }
+
     /**
      * A queued permission request. Leaving the pending state is the handoff between granting,
      * expiring and cancelling: only the winner completes the future. This lets the grant publish
@@ -429,29 +652,29 @@ public class SemaphoreBulkhead implements Bulkhead {
     }
 
     private class BulkheadEventProcessor extends EventProcessor<BulkheadEvent> implements
-        EventPublisher, EventConsumer<BulkheadEvent> {
+            EventPublisher, EventConsumer<BulkheadEvent> {
 
         @Override
         public EventPublisher onCallPermitted(
-            EventConsumer<BulkheadOnCallPermittedEvent> onCallPermittedEventConsumer) {
+                EventConsumer<BulkheadOnCallPermittedEvent> onCallPermittedEventConsumer) {
             registerConsumer(BulkheadOnCallPermittedEvent.class.getName(),
-                onCallPermittedEventConsumer);
+                    onCallPermittedEventConsumer);
             return this;
         }
 
         @Override
         public EventPublisher onCallRejected(
-            EventConsumer<BulkheadOnCallRejectedEvent> onCallRejectedEventConsumer) {
+                EventConsumer<BulkheadOnCallRejectedEvent> onCallRejectedEventConsumer) {
             registerConsumer(BulkheadOnCallRejectedEvent.class.getName(),
-                onCallRejectedEventConsumer);
+                    onCallRejectedEventConsumer);
             return this;
         }
 
         @Override
         public EventPublisher onCallFinished(
-            EventConsumer<BulkheadOnCallFinishedEvent> onCallFinishedEventConsumer) {
+                EventConsumer<BulkheadOnCallFinishedEvent> onCallFinishedEventConsumer) {
             registerConsumer(BulkheadOnCallFinishedEvent.class.getName(),
-                onCallFinishedEventConsumer);
+                    onCallFinishedEventConsumer);
             return this;
         }
 
@@ -471,9 +694,13 @@ public class SemaphoreBulkhead implements Bulkhead {
         private long requestCount = 0;
         private long permissionSum = 0; // sum for permission waiting times among requests
         private long operationSum = 0; // sum for operational latencies among requests
+        private long concurrencySum = 0;
+        private int peakConcurrency = 0;
+        private boolean queuedDemand;
+        private final AtomicLong rejectedRequests = new AtomicLong();
         private long historicalSum = 0;
         private long historicalCount = 0;
-        private long minimum = Long.MAX_VALUE; // min latency observed across all requests
+        private long minimum = Long.MAX_VALUE;
         private volatile LatencySnapshot latest;
 
         private BulkheadMetrics() {
@@ -483,7 +710,8 @@ public class SemaphoreBulkhead implements Bulkhead {
 
         // if conditions for starting a new current window are satisfied
         // calculate the five main latencies and proceed with the next request
-        private synchronized void recordLatency(long permission, long operation) {
+        private synchronized LatencySnapshot recordLatency(long permission, long operation,
+                                                           int inFlight, boolean queued) {
             long now = System.nanoTime();
 
             if (requestCount == 0) {
@@ -493,18 +721,20 @@ public class SemaphoreBulkhead implements Bulkhead {
             requestCount++;
             permissionSum += permission;
             operationSum += operation;
-
-            minimum = Math.min(minimum, permission + operation);
+            concurrencySum += inFlight;
+            peakConcurrency = Math.max(peakConcurrency, inFlight);
+            queuedDemand |= queued;
 
             if (now - windowStart >= CURRENT_WINDOW
                     && requestCount >= MIN_SAMPLES) {
-                calculateLatencies(now);
+                return calculateLatencies(now);
             }
+            return null;
         }
 
         // this method calculates the hist latency
         // and the current latency snapshot
-        private void calculateLatencies(long now) {
+        private LatencySnapshot calculateLatencies(long now) {
             // Remove outdated historical windows
             while (!history.isEmpty() && now - history.peekFirst().endTime() > HISTORICAL_WINDOW) {
                 historicalCount -= history.peekFirst().count;
@@ -518,9 +748,21 @@ public class SemaphoreBulkhead implements Bulkhead {
             double P = (double) permissionSum / requestCount;
             double O = (double) operationSum / requestCount;
             double C = P + O;
+            // update the min with the avg of the current window
+            minimum = Math.min(minimum, Math.max(1L, Math.round(O))); // so we update min also here, but with O?
+            double actualConcurrency = (double) concurrencySum / requestCount;
+            long rejected = rejectedRequests.getAndSet(0);
+            // if the current concurrency reached the set limit
+            // or any request wasn't permitted
+            // or any is waiting
+            // or the avg perm time is too long
+            // increase the limits
+            boolean admissionPressure = peakConcurrency >= config.getMaxConcurrentCalls()
+                    || rejected > 0 || queuedDemand || P >= Math.max(1_000_000.0, O * 0.10);
 
             // Publish a consistent snapshot
-            latest = new LatencySnapshot(minimum, H, C, P, O);
+            latest = new LatencySnapshot(minimum, H, C, P, O,
+                    actualConcurrency, peakConcurrency, rejected, admissionPressure);
 
             // Move the current window into history
             history.addLast(new LatencyWindow(
@@ -530,9 +772,40 @@ public class SemaphoreBulkhead implements Bulkhead {
             historicalSum += permissionSum + operationSum;
 
             // Reset current measurements
+            clearCurrentSamples();
+            return latest;
+        }
+
+        private void clearCurrentSamples() {
             requestCount = 0;
             permissionSum = 0;
             operationSum = 0;
+            concurrencySum = 0;
+            peakConcurrency = 0;
+            queuedDemand = false;
+        }
+
+        private synchronized void resetCurrentWindow() {
+            clearCurrentSamples();
+            rejectedRequests.set(0);
+        }
+
+        private synchronized void resetAll() {
+            resetCurrentWindow();
+            history.clear();
+            historicalSum = 0;
+            historicalCount = 0;
+            minimum = Long.MAX_VALUE;
+            latest = null;
+        }
+
+        private synchronized void updateMinimum(double operation) {
+            minimum = Math.max(1L, Math.round(operation));
+            if (latest != null) {
+                latest = new LatencySnapshot(minimum, latest.H(), latest.C(), latest.P(),
+                        latest.O(), latest.actualConcurrency(), latest.peakConcurrency(),
+                        latest.rejectedRequests(), latest.admissionPressure());
+            }
         }
 
         @Override
@@ -546,7 +819,7 @@ public class SemaphoreBulkhead implements Bulkhead {
         }
     }
 
-    private final class ExtendedSemaphore extends Semaphore {
+    private static final class ExtendedSemaphore extends Semaphore {
         ExtendedSemaphore(int permits, boolean fair) {
             super(permits, fair);
         }
@@ -557,3 +830,4 @@ public class SemaphoreBulkhead implements Bulkhead {
         }
     }
 }
+

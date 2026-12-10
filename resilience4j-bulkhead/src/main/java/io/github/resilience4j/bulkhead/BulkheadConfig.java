@@ -35,17 +35,23 @@ public class BulkheadConfig implements Serializable {
     public static final boolean DEFAULT_WRITABLE_STACK_TRACE_ENABLED = true;
     public static final boolean DEFAULT_FAIR_CALL_HANDLING_STRATEGY_ENABLED = true;
 
+    public static final int MIN_ADAPTIVE_CONCURRENT_CALLS = 1;
+    public static final int MAX_ADAPTIVE_CONCURRENT_CALLS = 100;
+
     private final int maxConcurrentCalls;
     private final Duration maxWaitDuration;
     private final boolean writableStackTraceEnabled;
     private final boolean fairCallHandlingEnabled;
+    private final boolean adaptiveEnabled;
 
     private BulkheadConfig(int maxConcurrentCalls, Duration maxWaitDuration,
-        boolean writableStackTraceEnabled, boolean fairCallHandlingEnabled) {
+                           boolean writableStackTraceEnabled, boolean fairCallHandlingEnabled,
+                           boolean adaptiveEnabled) {
         this.maxConcurrentCalls = maxConcurrentCalls;
         this.maxWaitDuration = maxWaitDuration;
         this.writableStackTraceEnabled = writableStackTraceEnabled;
         this.fairCallHandlingEnabled = fairCallHandlingEnabled;
+        this.adaptiveEnabled = adaptiveEnabled;
     }
 
     /**
@@ -91,14 +97,19 @@ public class BulkheadConfig implements Serializable {
         return fairCallHandlingEnabled;
     }
 
+    public boolean isAdaptiveEnabled() {
+        return adaptiveEnabled;
+    }
+
     @Override
     public String toString() {
         return "BulkheadConfig{" +
-            "maxConcurrentCalls=" + maxConcurrentCalls +
-            ", maxWaitDuration=" + maxWaitDuration +
-            ", writableStackTraceEnabled=" + writableStackTraceEnabled +
-            ", fairCallHandlingEnabled=" + fairCallHandlingEnabled +
-            "}";
+                "maxConcurrentCalls=" + maxConcurrentCalls +
+                ", maxWaitDuration=" + maxWaitDuration +
+                ", writableStackTraceEnabled=" + writableStackTraceEnabled +
+                ", fairCallHandlingEnabled=" + fairCallHandlingEnabled +
+                (adaptiveEnabled ? ", adaptiveEnabled=true" : "") +
+                "}";
     }
 
     public static class Builder {
@@ -107,6 +118,7 @@ public class BulkheadConfig implements Serializable {
         private Duration maxWaitDuration;
         private boolean writableStackTraceEnabled;
         private boolean fairCallHandlingEnabled;
+        private boolean adaptiveEnabled;
 
         public Builder() {
             this.maxConcurrentCalls = DEFAULT_MAX_CONCURRENT_CALLS;
@@ -120,6 +132,7 @@ public class BulkheadConfig implements Serializable {
             this.maxWaitDuration = bulkheadConfig.getMaxWaitDuration();
             this.writableStackTraceEnabled = bulkheadConfig.isWritableStackTraceEnabled();
             this.fairCallHandlingEnabled = bulkheadConfig.isFairCallHandlingEnabled();
+            this.adaptiveEnabled = bulkheadConfig.isAdaptiveEnabled();
         }
 
         /**
@@ -131,7 +144,7 @@ public class BulkheadConfig implements Serializable {
         public Builder maxConcurrentCalls(int maxConcurrentCalls) {
             if (maxConcurrentCalls < 0) {
                 throw new IllegalArgumentException(
-                    "maxConcurrentCalls must be an integer value >= 0");
+                        "maxConcurrentCalls must be an integer value >= 0");
             }
             this.maxConcurrentCalls = maxConcurrentCalls;
             return this;
@@ -158,7 +171,7 @@ public class BulkheadConfig implements Serializable {
         public Builder maxWaitDuration(Duration maxWaitDuration) {
             if (maxWaitDuration.toMillis() < 0) {
                 throw new IllegalArgumentException(
-                    "maxWaitDuration must be a positive integer value >= 0");
+                        "maxWaitDuration must be a positive integer value >= 0");
             }
             this.maxWaitDuration = maxWaitDuration;
             return this;
@@ -192,14 +205,25 @@ public class BulkheadConfig implements Serializable {
             return this;
         }
 
+        public Builder adaptiveEnabled(boolean adaptiveEnabled) {
+            this.adaptiveEnabled = adaptiveEnabled;
+            return this;
+        }
+
         /**
          * Builds a BulkheadConfig
          *
          * @return the BulkheadConfig
          */
         public BulkheadConfig build() {
+            if (adaptiveEnabled && (maxConcurrentCalls < MIN_ADAPTIVE_CONCURRENT_CALLS
+                    || maxConcurrentCalls > MAX_ADAPTIVE_CONCURRENT_CALLS)) {
+                throw new IllegalArgumentException("Adaptive concurrency must be between "
+                        + MIN_ADAPTIVE_CONCURRENT_CALLS + " and " + MAX_ADAPTIVE_CONCURRENT_CALLS);
+            }
             return new BulkheadConfig(maxConcurrentCalls, maxWaitDuration,
-                writableStackTraceEnabled, fairCallHandlingEnabled);
+                    writableStackTraceEnabled, fairCallHandlingEnabled, adaptiveEnabled);
         }
     }
 }
+

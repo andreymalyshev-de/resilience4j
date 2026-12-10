@@ -1,0 +1,19 @@
+java=21.0.13.1
+processors=16
+phase_seconds=30
+warmup_seconds=5
+repeats=2
+initial_limit=25
+fixed_limit=25
+modes=FIXED,AIMD_DEMAND_AWARE,ENHANCED
+max_wait_ms=5
+aimd_demand_aware_reference=minimum_window_mean; demand_aware_increase
+aimd_scope=simplified_Issue_201_inspired; no_periodic_reconfiguration_or_dynamic_wait
+fixed_scope=modified_semaphore_bulkhead_with_adaptation_disabled
+window_seconds=1
+min_samples=20
+aimd_increase=1
+aimd_decrease_factor=0.75
+latency_tolerance=0.20
+slo_ms=100
+scenarios=[Scenario[name=demand_growth, phases=[Phase[name=initial, rate=500, operationMillis=20, capacity=100], Phase[name=growth, rate=1600, operationMillis=20, capacity=100], Phase[name=recovery, rate=500, operationMillis=20, capacity=100]]], Scenario[name=congestion, phases=[Phase[name=initial, rate=1000, operationMillis=20, capacity=100], Phase[name=capacity_drop, rate=1000, operationMillis=20, capacity=12], Phase[name=recovery, rate=1000, operationMillis=20, capacity=100]]], Scenario[name=intrinsic_slowdown, phases=[Phase[name=initial, rate=1000, operationMillis=20, capacity=100], Phase[name=slowdown, rate=1000, operationMillis=60, capacity=100], Phase[name=recovery, rate=1000, operationMillis=20, capacity=100]]]]

@@ -26,3 +26,4 @@ concurrency and if not helps make MIN = OT
 
 ***ADD ADJUSTMENT MECHANISM TO MIN_SAMPLES***
 ***why latSnap volatile?***
+***ggf. delete references to H, P and C***
