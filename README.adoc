@@ -1,3 +1,11 @@
+== Adaptive Bulkhead — Enhanced AIMD
+
+This branch introduces an adaptive concurrency controller for Resilience4j, featuring latency-based congestion detection, targeted capacity probing, automatic rollback and dynamic latency baseline adaptation.
+
+link:benchmarks/adaptive-bulkhead/README.md[Benchmark results and reproduction instructions]
+
+'''
+
 = Fault tolerance library designed for functional programming
 :author: Robert Winkler and Bohdan Storozhuk
 :icons:
