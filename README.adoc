@@ -2,7 +2,7 @@
 
 This branch introduces an adaptive concurrency controller for Resilience4j, featuring latency-based congestion detection, targeted capacity probing, automatic rollback and dynamic latency baseline adaptation.
 
-link:https://github.com/andreymalyshev-de/resilience4j/blob/adaptive-bulkhead-hybrid/benchmarks/adaptive-bulkhead/README.md[Project documentation, benchmark results and reproduction instructions]
+link:https://github.com/andreymalyshev-de/resilience4j/blob/adaptive-bulkhead-hybrid/benchmarks/adaptive-bulkhead/README.md[Project documentation, and benchmark results]
 
 link:benchmarks/adaptive-bulkhead/README.md[Benchmark settings and reproduction instructions]
 
