@@ -54,13 +54,6 @@ import static java.util.Objects.requireNonNull;
  * A Bulkhead implementation based on a semaphore.
  */
 public class SemaphoreBulkhead implements Bulkhead {
-
-    private record LatencyWindow(
-            long endTime,
-            long count,
-            long totalLatency
-    ) {}
-
     // M - Minimum latency reference
     // H - Historical total latency, per se 30s window
     // C - Current total latency, C = P + O per se 1s window
@@ -68,13 +61,8 @@ public class SemaphoreBulkhead implements Bulkhead {
     // 0 - Average operation latency, per se 1s window
     private record LatencySnapshot(
             long M,
-            double H,
-            double C,
-            double P,
             double O,
             double actualConcurrency,
-            int peakConcurrency,
-            long rejectedRequests,
             boolean admissionPressure
     ) {}
 
@@ -689,7 +677,6 @@ public class SemaphoreBulkhead implements Bulkhead {
         private static final long CURRENT_WINDOW = TimeUnit.SECONDS.toNanos(1);
         private static final long HISTORICAL_WINDOW = TimeUnit.SECONDS.toNanos(30);
         private static final int MIN_SAMPLES = 20;
-        private final Deque<LatencyWindow> history = new ArrayDeque<>();
         private long windowStart;
         private long requestCount = 0;
         private long permissionSum = 0; // sum for permission waiting times among requests
@@ -698,8 +685,6 @@ public class SemaphoreBulkhead implements Bulkhead {
         private int peakConcurrency = 0;
         private boolean queuedDemand;
         private final AtomicLong rejectedRequests = new AtomicLong();
-        private long historicalSum = 0;
-        private long historicalCount = 0;
         private long minimum = Long.MAX_VALUE;
         private volatile LatencySnapshot latest;
 
@@ -735,15 +720,6 @@ public class SemaphoreBulkhead implements Bulkhead {
         // this method calculates the hist latency
         // and the current latency snapshot
         private LatencySnapshot calculateLatencies(long now) {
-            // Remove outdated historical windows
-            while (!history.isEmpty() && now - history.peekFirst().endTime() > HISTORICAL_WINDOW) {
-                historicalCount -= history.peekFirst().count;
-                historicalSum -= history.peekFirst().totalLatency;
-                history.removeFirst();
-            }
-
-            double H = historicalCount == 0 ? Double.NaN : (double) historicalSum / historicalCount;
-
             // Calculate current latencies
             double P = (double) permissionSum / requestCount;
             double O = (double) operationSum / requestCount;
@@ -761,15 +737,8 @@ public class SemaphoreBulkhead implements Bulkhead {
                     || rejected > 0 || queuedDemand || P >= Math.max(1_000_000.0, O * 0.10);
 
             // Publish a consistent snapshot
-            latest = new LatencySnapshot(minimum, H, C, P, O,
-                    actualConcurrency, peakConcurrency, rejected, admissionPressure);
-
-            // Move the current window into history
-            history.addLast(new LatencyWindow(
-                    now, requestCount, permissionSum + operationSum
-            ));
-            historicalCount += requestCount;
-            historicalSum += permissionSum + operationSum;
+            latest = new LatencySnapshot(minimum, O,
+                    actualConcurrency, admissionPressure);
 
             // Reset current measurements
             clearCurrentSamples();
@@ -792,9 +761,6 @@ public class SemaphoreBulkhead implements Bulkhead {
 
         private synchronized void resetAll() {
             resetCurrentWindow();
-            history.clear();
-            historicalSum = 0;
-            historicalCount = 0;
             minimum = Long.MAX_VALUE;
             latest = null;
         }
@@ -802,9 +768,8 @@ public class SemaphoreBulkhead implements Bulkhead {
         private synchronized void updateMinimum(double operation) {
             minimum = Math.max(1L, Math.round(operation));
             if (latest != null) {
-                latest = new LatencySnapshot(minimum, latest.H(), latest.C(), latest.P(),
-                        latest.O(), latest.actualConcurrency(), latest.peakConcurrency(),
-                        latest.rejectedRequests(), latest.admissionPressure());
+                latest = new LatencySnapshot(minimum,
+                        latest.O(), latest.actualConcurrency(), latest.admissionPressure());
             }
         }
 
